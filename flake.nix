@@ -27,7 +27,9 @@
             ];
 
             shellHook = ''
-              unset PYTHONPATH
+              unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
+              export UV_PYTHON="${pkgs.python314}/bin/python"
+              export UV_PYTHON_DOWNLOADS=never
               uv sync
               . .venv/bin/activate
             '';
