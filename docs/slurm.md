@@ -1,5 +1,7 @@
 # High-Performance Computing on `slurm` Clusters
 
+> **Note (Optional / Legacy Reference):** `mambagym` now targets portable single-GPU (16–24 GB) cloud/local instances managed with `uv` rather than requiring a Slurm cluster or `conda`. This guide is kept as a reference if you have access to a Slurm cluster.
+
 ## Premise
 
 Using high-performance clusters with `slurm` gives us access to a myriad of high-performance CPUs and GPUs on which to run intensive machine learning programs in order to reduce training times.

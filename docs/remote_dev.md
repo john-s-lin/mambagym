@@ -1,5 +1,7 @@
 # Remote development with SSH on Visual Studio Code
 
+> **Note (Optional / Legacy Reference):** This guide reflects an older UofT Slurm + `conda` setup (`conda_setup.sh` has been removed). `mambagym` now uses `uv` (`pyproject.toml` + `uv.lock`) and targets portable single-GPU cloud/local instances. The VS Code Remote SSH workflow itself still applies to rented GPU VMs.
+
 This is the recommended way to develop for this project, for the following reasons:
 
 - Access to high-performance compute including access to `cuda`-enabled Nvidia GPUs.
