@@ -23,7 +23,7 @@
   - Preprocess and resize to `256 × 256` once on an ephemeral cloud host (either a Kaggle Notebook with `/kaggle/input/` attached or a cheap cloud pod with ~250 GB scratch disk), save the compact compressed `.h5` store, and prune raw extracted files.
 - **Offline preprocessing & storage contract (Cloudflare R2 + HDF5):**
   - Decode DICOM slices to **raw Hounsfield Units (HU)** → resize to `256 × 256` → store raw HU (`int16` or `float32`) in a **compressed HDF5 (`.h5`) archive** (~2–10 GB total, organized by `patient_id/{ldct,ndct}` with embedded preprocessing metadata) + frozen JSON manifest (`manifest.json`) for a **patient-level split** across the 10 patients (e.g., 7 train / 1 val / 2 test, zero subject overlap).
-  - Apply HU windowing and `[0, 1]` normalization **on the fly in the dataloader** (`[VERIFY: HU window / [0, 1] range]`), keeping the 100+ GB DICOM → `.h5` conversion strictly one-time even if windowing or normalization settings change later.
+  - Apply a **fixed HU window** (`[-1000, 1000]` HU clipped and linearly scaled to `[0, 1]`, applied identically to LDCT and NDCT) **on the fly in the dataloader** (configurable via CLI/config), preserving physical attenuation scale across slices and keeping the 100+ GB DICOM → `.h5` conversion strictly one-time even if windowing settings change later.
   - Store the compressed `.h5` dataset, `manifest.json`, and spot-GPU run artifacts (per-epoch checkpoints, append-only logs) in **Cloudflare R2** (`r2://mambagym/datasets/` and `r2://mambagym/runs/<run_id>/`) for $0 egress and provider-agnostic portability across RunPod, Vast.ai, Lambda, Colab, or Slurm.
   - **Training-time I/O on GPU instances:** Pull the `.h5` file from R2 to local NVMe. Either read via `h5py` (opening the handle lazily per `DataLoader` worker) or unpack once to per-patient stacked `.npy` files (`{patient}_{ldct,ndct}.npy`) for fork-safe, zero-copy `np.load(..., mmap_mode="r")` reads across PyTorch and JAX.
 - **Local smoke-test data (macOS / CPU):**
@@ -35,18 +35,14 @@
 ### RED-CNN (Baseline)
 - 10-layer conv/deconv residual encoder-decoder, Gaussian weight init $\mathcal{N}(0, 0.01^2)$ (~1.85M params).
 
-### DenoMamba (Exact Replication)
+### DenoMamba (Clean Paper-Faithful Specification)
 - **Macro hourglass:** $K = 4$ encoder-decoder stages; block counts $E = [4, 6, 6, 8]$, $D = [6, 6, 4, 2]$ (42 FuseSSM blocks total).
-- **Channels:** Encoder `[48, 96, 192, 384]`, Decoder `[192, 96, 48, 48]`; input stem `1 → 48`, output head `48 → 1`.
-- **Resampling & skips:** Spatial resolution halves at encoder stages 1–3 and doubles at decoder stages 1–3 (input $H, W$ must be divisible by 8; `256 × 256` satisfies this). Additive encoder-decoder skips: `Up(x_dec) + x_enc`, with final full-res refinement stage ($D_4 = 2$).
-- **FuseSSM block:** Three parallel pathways `{SpatialSSM(z_in), ChannelSSM(z_in), Identity(z_in)}` concatenated to $3C'$ channels, fused via **CFM**: `Conv1x1(z_pool) + Conv3x3(Conv3x3(z_pool))` back to $C'$.
-- **SSM parameters (Spatial & Channel):** State expansion $N = 16$, local conv width `d_conv = 4`, block expansion $\alpha = 2$, `LayerNorm` pre-norm.
-- **Channel SSM second stage:** ReLU gated depthwise-conv network (`Conv1x1(ReLU(DWConv3x3(Conv1x1(z))) ⊙ DWConv3x3(Conv1x1(z))) + z`).
-- **Target parameter count:** **112.62M**.
-- **`[VERIFY in icon-lab/DenoMamba]`:**
-  1. `ChannelSSM` patch size `(p, p)` and `(Batch, P, C') <-> (Batch, C', P)` transpose mechanics.
-  2. `SpatialSSM` 2D scan directions (1-way vs. 4-way SS2D) and `DWConv3x3` vs. `d_conv=4` interaction.
-  3. Exact `Down(·)` / `Up(·)` operators (PixelUnshuffle/PixelShuffle vs. strided/transposed conv).
+- **Channels & global residual:** Symmetric channels — Encoder `[48, 96, 192, 384]`, Decoder `[192, 96, 48, 48]`; input stem `Conv3x3(1 → 48)`, output head `Conv3x3(48 → 1)` with global residual `out + x_in`.
+- **Resampling & skips:** `Down(·)` = `Conv3x3(C → C//2) + PixelUnshuffle(2)` and `Up(·)` = `Conv3x3(C → 2C) + PixelShuffle(2)` (halving/doubling spatial resolution at stages 1–3; input $H, W$ must be divisible by $8p$, satisfied by `256 × 256` with $p = 8$). Additive encoder-decoder skips: `Up(x_dec) + x_enc`, with final full-res refinement stage ($D_4 = 2$).
+- **FuseSSM block:** Three parallel pathways `{SpatialSSM(z_in), ChannelSSM(z_in), Identity(z_in)}` (single pre-norm per SSM branch, no dead `project_out` layer) concatenated to $3C'$ channels and fused via **CFM**: `Conv1x1(z_pool) + Conv3x3(Conv3x3(z_pool))` back to $C'$.
+- **SpatialSSM:** `LayerNorm` pre-norm → 1-way Mamba raster scan over spatial tokens $(B, H'W', C')$ with state expansion $N = 16$, local conv width `d_conv = 4`, block expansion $\alpha = 2$.
+- **ChannelSSM:** `LayerNorm` pre-norm → non-overlapping $(p \times p)$ patching ($p = 8$, dividing `256, 128, 64, 32` cleanly at all 4 scales), reshaping $(B, C', H', W') \to (B \cdot \frac{H'W'}{p^2}, C', p^2)$ so the SSM scans genuinely across the $C'$ channel sequence with token dim $p^2 = 64$ ($N = 16$, `d_conv = 4`, $\alpha = 2$) → reshape back to $(B, C', H', W')$ → **GDFN** gated depthwise-conv FFN (`Conv1x1 → DWConv3x3 → GELU gate → Conv1x1`, expansion `2.66`) with residual `+ x_2`.
+- **Parameter count:** Differs slightly from the reference repo's `112.62M` (which included an unreachable `ChannelSSM` transpose, duplicate LayerNorms, dead `project_out` weights, and an asymmetric `96`-channel decoder level 1). The exact clean parameter count is recorded on first build and enforced identically across PyTorch and JAX.
 
 ### Mandatory Parity Gate (Before Training)
 1. **Exact parameter count match** between PyTorch and JAX for both RED-CNN and DenoMamba.
@@ -57,7 +53,7 @@
 - **Matched hyperparameters (paper protocol):**
   - Optimizer: Adam ($\beta_1 = 0.5$, $\beta_2 = 0.999$ — explicitly override the `0.9` default in both PyTorch and Optax).
   - LR schedule: initial $1 \times 10^{-4}$, halved every 30 epochs ($\gamma = 0.5$ at epochs 30, 60, 90), 100 epochs total.
-  - `[VERIFY in icon-lab/DenoMamba]`: Loss function (`L1Loss` from paper v2 vs. `MSELoss` from paper v1), default `batch_size`, and data augmentation.
+  - Loss, clipping & batching: `L1Loss`, global gradient-norm clipping (`max_norm = 1.0`), no data augmentation in Phase 1, and matched `batch_size` tuned for 16–24 GB VRAM across PyTorch and JAX.
 - **Framework idiomatic peak:**
   - **PyTorch:** `bf16` AMP, `torch.compile`, pinned-memory multi-worker `DataLoader`, `mamba-ssm` CUDA kernels (behind an isolated scan seam).
   - **JAX:** `@jax.jit`, `bf16`, `jax.lax.associative_scan`, async host-to-device prefetching.
@@ -69,7 +65,7 @@
 
 ## 6. Evaluation Suite (Shared, NumPy / SciPy)
 
-- **Quantitative:** PSNR (dB), SSIM (%), RMSE (%) `[VERIFY: data_range & HU window]`, plus **Wilcoxon signed-rank test ($p < 0.05$)** across test slices (`scipy.stats.wilcoxon`).
+- **Quantitative:** PSNR (dB), SSIM (%), RMSE (%) computed with fixed `data_range = 1.0` on the `[-1000, 1000]` HU → `[0, 1]` windowed slices, plus **Wilcoxon signed-rank test ($p < 0.05$)** across test slices (`scipy.stats.wilcoxon`).
 - **Paper reference targets (25%-dose Mayo, Table III):**
   - RED-CNN: `42.19 ± 3.03 dB` PSNR, `96.91 ± 1.65%` SSIM, `8.46 ± 0.32%` RMSE.
   - DenoMamba: `42.69 ± 2.85 dB` PSNR, `97.07 ± 1.74%` SSIM, `8.00 ± 0.33%` RMSE.
@@ -157,23 +153,23 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    subgraph HOURGLASS["DenoMamba Hourglass (K = 4, 112.62M Params)"]
-        IN["LDCT Input\n256x256x1"] --> STEM["Stem Conv\n1 -> 48"]
+    subgraph HOURGLASS["DenoMamba Hourglass (K = 4, Clean Spec)"]
+        IN["LDCT Input\n256x256x1"] --> STEM["Stem Conv3x3\n1 -> 48"]
         STEM --> E1["Enc 1: 4x FuseSSM\n256x256x48"]
-        E1 -->|"Down 2x"| E2["Enc 2: 6x FuseSSM\n128x128x96"]
-        E2 -->|"Down 2x"| E3["Enc 3: 6x FuseSSM\n64x64x192"]
-        E3 -->|"Down 2x"| E4["Enc 4 (Bottleneck): 8x FuseSSM\n32x32x384"]
+        E1 -->|"PixelUnshuffle 2x"| E2["Enc 2: 6x FuseSSM\n128x128x96"]
+        E2 -->|"PixelUnshuffle 2x"| E3["Enc 3: 6x FuseSSM\n64x64x192"]
+        E3 -->|"PixelUnshuffle 2x"| E4["Enc 4 (Bottleneck): 8x FuseSSM\n32x32x384"]
 
-        E4 -->|"Up 2x + Skip E3"| D1["Dec 1: 6x FuseSSM\n64x64x192"]
-        D1 -->|"Up 2x + Skip E2"| D2["Dec 2: 6x FuseSSM\n128x128x96"]
-        D2 -->|"Up 2x + Skip E1"| D3["Dec 3: 4x FuseSSM\n256x256x48"]
+        E4 -->|"PixelShuffle 2x + Skip E3"| D1["Dec 1: 6x FuseSSM\n64x64x192"]
+        D1 -->|"PixelShuffle 2x + Skip E2"| D2["Dec 2: 6x FuseSSM\n128x128x96"]
+        D2 -->|"PixelShuffle 2x + Skip E1"| D3["Dec 3: 4x FuseSSM\n256x256x48"]
         D3 -->|"+ Skip Stem"| D4["Dec 4 (Refine): 2x FuseSSM\n256x256x48"]
-        D4 --> HEAD["Head Conv\n48 -> 1"] --> OUT["Denoised Output\n256x256x1"]
+        D4 --> HEAD["Head Conv3x3\n48 -> 1 (+ Input Skip)"] --> OUT["Denoised Output\n256x256x1"]
     end
 
     subgraph FUSE["Inside a Single FuseSSM Block"]
-        ZIN["z_in (H' x W' x C')"] --> SPA["Spatial SSM\nLayerNorm -> Linear(α) -> DWConv3x3\n-> SSM (N=16, d_conv=4) -> Gate + Res"]
-        ZIN --> CHA["Channel SSM\nLayerNorm -> Linear(α) -> DWConv3x3\n-> Transpose -> SSM -> Transpose\n-> Gate + Res -> ReLU Gated Conv"]
+        ZIN["z_in (H' x W' x C')"] --> SPA["Spatial SSM\nLayerNorm -> 1-Way Mamba\n(L=H'W', D=C', N=16, d_conv=4)"]
+        ZIN --> CHA["Channel SSM\nLayerNorm -> 8x8 Patch -> Mamba\n(L=C', D=64) -> Unpatch -> GDFN + Res"]
         ZIN --> ID["Identity Path\nI(z_in)"]
 
         SPA --> CAT["Concat (3C')"]
