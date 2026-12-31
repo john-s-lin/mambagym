@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mambagym-jax"
+version = "0.1.0"
+description = "JAX backend for DenoMamba and RED-CNN in mambagym."
+authors = [{ name = "john-s-lin" }]
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "mambagym-core",
+    "jax>=0.12.2",
+    "flax>=0.10",
+    "optax>=0.2.0",
+]
+
+[project.optional-dependencies]
+# CUDA-enabled JAX wheels are Linux-only.
+cuda12 = ["jax[cuda12]>=0.12.2; sys_platform == 'linux'"]
+cuda13 = ["jax[cuda13]>=0.12.2; sys_platform == 'linux'"]
+tpu = ["jax[tpu]>=0.12.2; sys_platform == 'linux'"]
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.uv]
+conflicts = [
+    [{ extra = "cuda12" }, { extra = "cuda13" }],
+    [{ extra = "cuda12" }, { extra = "tpu" }],
+    [{ extra = "cuda13" }, { extra = "tpu" }],
+]
+
+[tool.uv.sources]
+mambagym-core = { path = "../../core", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mambagym_jax"]

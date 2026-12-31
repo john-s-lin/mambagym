@@ -12,14 +12,14 @@
 - **Portability rules:**
   - No cluster-specific lock-in (data paths and output directories configured via CLI/env).
   - No hardcoded `.cuda()` assumptions in PyTorch; isolate the PyTorch SSM scan behind a thin interface so pure-PyTorch or `TorchTPU` backends remain swappable later.
-- **Environment:** Reproducible `uv` lockfile (`pyproject.toml` + `uv.lock`) and Nix dev shell (`flake.nix`) targeting **Python 3.14 (`>=3.14,<3.15`)**, the latest Python with full wheel coverage across `torch` (bundles CUDA 13 on Linux), `jax[cuda12]`/`jax[cuda13]` (Linux `x86_64` & `aarch64`), `scikit-image`, and `h5py`. Accelerator backends are selected via Linux-only extras (`uv sync --extra cuda13`, `--extra cuda12`, or `--extra tpu`), while `mamba-ssm` is installed separately on CUDA hosts (`uv pip install --no-build-isolation mamba-ssm`).
+- **Environment:** Three standalone, hermetic `uv` projects—`core/` (`mambagym-core`), `backends/torch/` (`mambagym-torch`), and `backends/jax/` (`mambagym-jax`)—each with its own `pyproject.toml`, `uv.lock`, and `.venv` (with both backends referencing `../../core` as an editable source). Managed via a Nix dev shell (`flake.nix`) targeting **Python 3.14 (`>=3.14,<3.15`)** with `uv run` (`nix develop` + `uv run --project ...`, or `nix develop .#{core,torch,jax}`). Accelerator extras for JAX are Linux-only (`--extra cuda13`, `--extra cuda12`, or `--extra tpu`), while PyTorch bundles CUDA 13 on Linux and `mamba-ssm` (if used instead of a Triton scan) is installed separately into `backends/torch/.venv` on CUDA hosts.
 
 ## 3. Data Pipeline & Split Contract (Shared, Offline)
 
 - **Source:** Kaggle `andrewmvd/ct-low-dose-reconstruction` (10 Mayo Clinic patients, paired Quarter-Dose 25% vs. Full-Dose 100%, 1 mm & 3 mm slice thicknesses, B30 & D45 kernels — matching DenoMamba Table III).
 - **Data safety rule (100+ GB raw archive):**
   - **Never download raw files to a local machine.**
-  - Use `src/download_data.py` directly on a cloud GPU volume (or the Kaggle CLI / Notebooks for metadata inspection). It streams chunks to disk (`.zip.part` with HTTP `Range` resume), refuses macOS by default unless `--allow-local` is passed, checks free disk space (`--min-free-gb` + probed `Content-Length`), supports `--dry-run` and `--filter GLOB` (for Tier 1 subset extraction), validates against zip-slip/symlinks, and prunes the `.zip` archive after successful extraction by default (`--keep-archive` to retain).
+  - Use `uv run --project core mambagym-download` (`core/src/mambagym_core/download_data.py`) directly on a cloud GPU volume (or the Kaggle CLI / Notebooks for metadata inspection). It streams chunks to disk (`.zip.part` with HTTP `Range` resume), refuses macOS by default unless `--allow-local` is passed, checks free disk space (`--min-free-gb` + probed `Content-Length`), supports `--dry-run` and `--filter GLOB` (for Tier 1 subset extraction), validates against zip-slip/symlinks, and prunes the `.zip` archive after successful extraction by default (`--keep-archive` to retain).
   - Preprocess and resize to `256 × 256` once on an ephemeral cloud host (either a Kaggle Notebook with `/kaggle/input/` attached or a cheap cloud pod with ~250 GB scratch disk), save the compact compressed `.h5` store, and prune raw extracted files.
 - **Offline preprocessing & storage contract (Cloudflare R2 + HDF5):**
   - Decode DICOM slices to **raw Hounsfield Units (HU)** → resize to `256 × 256` → store raw HU (`int16` or `float32`) in a **compressed HDF5 (`.h5`) archive** (~2–10 GB total, organized by `patient_id/{ldct,ndct}` with embedded preprocessing metadata) + frozen JSON manifest (`manifest.json`) for a **patient-level split** across the 10 patients (e.g., 7 train / 1 val / 2 test, zero subject overlap).
@@ -46,7 +46,7 @@
 
 ### Mandatory Parity Gate (Before Training)
 1. **Exact parameter count match** between PyTorch and JAX for both RED-CNN and DenoMamba.
-2. **Forward-pass equivalence:** Load one exported weight set into both frameworks and assert matching outputs on a dummy `256 × 256` input in `fp32`.
+2. **Forward-pass equivalence:** Export one weight set and dummy `256 × 256` input/output across the isolated backend environments (`backends/torch` ↔ `backends/jax`) and assert matching outputs in `fp32`.
 
 ## 5. Training & Timing Protocol
 

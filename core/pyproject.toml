@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mambagym-core"
+version = "0.1.0"
+description = "Shared data pipeline, preprocessing, config, and evaluation for mambagym."
+authors = [{ name = "john-s-lin" }]
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "requests>=2.32.5",
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "scikit-image>=0.26.0",
+    "h5py>=3.16.0",
+    "pydicom>=3.0",
+    "pillow>=11.0",
+]
+
+[project.scripts]
+mambagym-download = "mambagym_core.download_data:main"
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mambagym_core"]

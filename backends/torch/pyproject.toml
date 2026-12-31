@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mambagym-torch"
+version = "0.1.0"
+description = "PyTorch backend for DenoMamba and RED-CNN in mambagym."
+authors = [{ name = "john-s-lin" }]
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "mambagym-core",
+    "torch>=2.16.0",
+]
+# mamba-ssm is intentionally not declared as a hard dependency: install it
+# separately on CUDA hosts if needed (`uv pip install --no-build-isolation mamba-ssm`),
+# or use a Triton selective-scan kernel behind the scan seam.
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.uv.sources]
+mambagym-core = { path = "../../core", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mambagym_torch"]
